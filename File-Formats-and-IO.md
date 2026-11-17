@@ -1,6 +1,6 @@
-# File Formats and Universal Ingestion
+# File Formats, Out-of-Core Streaming & Clinical PDF Reporting
 
-A cornerstone of Repolaris is its **universal, zero-dependency ingestion engine** (`repolaris.io.ecg_loader`), capable of reading all major international clinical and academic ECG formats.
+A cornerstone of Repolaris is its **universal, zero-dependency ingestion and reporting engine** (`repolaris.io`), capable of reading all major international clinical, hospital, and academic ECG formats, streaming 24h–48h Holter recordings out-of-core via `np.memmap`, and generating printable 2-page clinical PDF reports.
 
 ---
 
@@ -8,98 +8,92 @@ A cornerstone of Repolaris is its **universal, zero-dependency ingestion engine*
 
 | Format | Extension | Origin / Hardware | Parser Details |
 | :--- | :--- | :--- | :--- |
+| **DICOM Waveform** | `.dcm`, `.dicom` | Hospital PACS & 12-Lead Carts | SOP Classes `1.2.840.10008.5.1.4.1.1.9.1.1` and `9.1.2`, tag `(5400, 1010)` multiplexed extraction to calibrated physical mV. |
+| **HL7 Annotated ECG** | `.xml`, `.aecg` | FDA Clinical Drug Trials (TQT) | ANSI/HL7 aECG XML standard, MDC_ECG lead mappings, and comma/period European decimal normalization. |
+| **SCP-ECG Standard** | `.scp` | Hospital & Holter Devices | CEN EN 1064 / ISO 13713 Sections 0, 3, and 6 uncompressed rhythm decoding with safety guards. |
 | **Portable Clinical ECG** | `.pecg` | Repolaris Native Exchange | 12-byte binary magic, CBOR/JSON metadata, Zstandard/Deflate compression, zero-copy `np.memmap`. |
 | **ISHNE 1.0 Standard** | `.ecg` | Commercial Holters (Mortara, GE, Rozinn) | Full 1998 standard, 522-byte header, nV integer scaling, demographic parsing, demultiplexing. |
 | **Excorde 3C** | `.e3c` | Fukuda Denshi Holter Monitors | In-memory ZIP extractor, 2-channel int16 binary stream, 25-byte QRS records (`<6IB`). |
 | **European Data Format** | `.edf`, `.edf+` | Wearable Patches & Polysomnography | Official EDF/EDF+ specification, 256-byte header, per-channel physical dimension scaling. |
 | **PhysioNet WFDB** | `.hea`, `.dat` | Clinical Research Benchmarks | Dual-file ASCII header parser, Format 16 bit-packed, Format 212 12-bit nibble packed. |
-| **Delimited Text / NumPy** | `.csv`, `.txt`, `.npy` | Community Sensors & Raw Dumps | Direct matrix ingestion with arbitrary delimiters. |
+| **Delimited Text / NumPy** | `.csv`, `.txt`, `.npy` | Community Sensors & Raw Dumps | Direct matrix ingestion and memory-mapped streaming with arbitrary delimiters. |
 
 ---
 
-## 2. Portable Clinical ECG (`.pecg`) Specification
+## 2. Format Sniffing Engine (`sniff_ecg_format`)
 
-The `.pecg` format was designed specifically for Repolaris to enable secure, de-identified peer consultation between clinical cardiologists and academic electrophysiologists.
+Rather than relying solely on file extensions, Repolaris inspects file headers and magic bytes to guarantee deterministic routing:
 
-### Binary Layout
-```
-+----------------------------------------------------------------------------------------------------+
-| Offset | Field                  | Type       | Description                                         |
-+----------------------------------------------------------------------------------------------------+
-| 0 - 3  | Magic Bytes            | char[4]    | b"PECG"                                             |
-| 4 - 5  | Format Version         | uint16     | Format version (default: 1)                         |
-| 6      | Header Encoding        | uint8      | 0 = UTF-8 JSON, 1 = CBOR                            |
-| 7      | Compression Mode       | uint8      | 0 = None (Raw), 1 = Zstandard (zstd), 2 = Deflate   |
-| 8 - 11 | Metadata Length (N)    | uint32     | Byte length of serialized metadata block            |
-| 12     | Metadata Block         | N bytes    | Structured demographics, channel specs, annotations |
-| 12 + N | Waveform Payload       | End of File| Compressed or contiguous 2D binary voltage array    |
-+----------------------------------------------------------------------------------------------------+
-```
+* **DICOM**: Inspects 128-byte preamble followed by `b"DICM"` signature at offset 128.
+* **SCP-ECG**: Reads bytes 0–14 verifying CRC, file length, and Section 0 ID (`sec_id == 0`).
+* **HL7 aECG**: Checks XML root elements for `<AnnotatedECG>` and the `urn:hl7-org:v3` namespace.
+* **PECG**: Verifies the `b"PECG"` 4-byte magic signature at offset 0.
+* **ISHNE**: Validates the `ISHNE1.0` magic signature and variable header block offsets.
 
-### De-Identification Guarantee
-When generating a `.pecg` file, direct identifiers (Patient Full Name, Hospital Medical Record Number, Exact Street Address) are automatically removed. Essential clinical variables required for electrophysiological interpretation are strictly preserved:
-* **Patient Age** (integer years)
-* **Sex / Gender** (`Male`, `Female`, `Unknown`)
-* **Race / Ethnicity** (for QT reference ranges)
-* **Pacemaker Implant Status** (`NO`, `YES`, `VVI`, `DDD`, `AAI`, `CRT`)
-* **Clinical Indication** (e.g., *"Syncope under sotalol therapy"*)
-
-### Python Usage Example
 ```python
-from repolaris.io.pecg_format import save_pecg, load_pecg
-import numpy as np
+from repolaris.io import sniff_ecg_format, load_ecg_dataset
 
-# Export an anonymized study package
-save_pecg(
-    filepath="patient_case_001.pecg",
-    signals=lead_matrix,            # Shape: (num_leads, num_samples) in mV
-    sampling_rate=500.0,
-    lead_names=["Lead I", "Lead II", "V5"],
-    patient_info={
-        "age": 58,
-        "sex": "Female",
-        "race": "Caucasian",
-        "indication": "Suspected drug-induced LQTS"
-    },
-    annotations={
-        "physician_notes": [
-            {"author": "Dr. Clinical Reviewer", "comment": "T-wave inversion observed on beat 84"}
-        ]
-    },
-    compression="zstd"              # Options: "zstd", "deflate", or "none"
+# Automatically detect format
+fmt = sniff_ecg_format("patient_ecg_file")
+print(f"Detected format: {fmt}")
+
+# Load all leads and clinical metadata
+signals, fs, meta = load_ecg_dataset("patient_ecg_file")
+print(f"Sampling frequency: {fs} Hz | Channels: {list(signals.keys())}")
+```
+
+---
+
+## 3. Out-of-Core Holter Streaming (`SignalBuffer` & `stream_ecg_chunks`)
+
+For continuous 24h–48h multi-lead Holter recordings ($> 1.8 \times 10^6$ samples per channel), `open_ecg_buffer()` and `stream_ecg_chunks()` back the signal array with an on-disk `np.memmap` cache so full-day recordings can be analyzed with bounded RAM usage:
+
+```python
+from repolaris.io import open_ecg_buffer, stream_ecg_chunks
+from repolaris.detection.pipeline import analyze_ecg_stream
+
+# 1. Zero-copy random-access lead slicing
+buf = open_ecg_buffer("24h_holter.ecg", mmap_threshold_samples=1_800_000)
+first_10s = buf.get_slice("Lead II", start_sample=0, end_sample=int(10 * buf.fs))
+
+# 2. Full-study overlapping window streaming analysis (5-minute chunks, 5-second overlap)
+results = analyze_ecg_stream("24h_holter.ecg", lead="Lead II", chunk_duration_sec=300.0, overlap_sec=5.0)
+print(f"Total Beats: {results['summary']['total_beats']} | AF Burden: {results['af_report']['af_burden_pct']:.2f}%")
+```
+
+---
+
+## 4. Printable 2-Page Clinical PDF Reports (`pdf_report.py`)
+
+Repolaris generates vector clinical PDF reports (`generate_clinical_pdf_report`) with zero external browser or LaTeX dependencies:
+* **Page 1:** Patient & Study Demographics, Executive Repolarization & Arrhythmia KPI Summary Table, a 10-second calibrated ECG disclosure strip ($25\text{ mm/s}$, $10\text{ mm/mV}$) with R-peak, Q-onset, and T-end markers, and the Clinical Events Diary.
+* **Page 2:** Hourly Holter Distribution Table, Poincaré Lorentz plot ($RR_n$ vs $RR_{n+1}$), and QT-RR Restitution & Hysteresis curve.
+
+```python
+from repolaris.io import generate_clinical_pdf_report
+
+generate_clinical_pdf_report(
+    filepath="patient_holter_report.pdf",
+    analysis_results=results,
+    patient_metadata={"patient_id": "PT-104", "age": 64, "sex": "Female", "indication": "Syncope"},
+    fs=buf.fs,
+    lead_name="Lead II",
 )
-
-# Open instantly with zero RAM overhead via memory-mapping (if compression="none"):
-metadata, signals = load_pecg("patient_case_001.pecg", mmap=False)
-print("Patient Age:", metadata["patient"]["age"])
-print("Lead Count: ", metadata["recording"]["num_channels"])
 ```
 
 ---
 
-## 3. ISHNE 1.0 Standard (`.ecg`)
+## 5. DICOM Waveform, HL7 aECG, SCP-ECG & Portable `.pecg`
 
-The International Society for Holter and Noninvasive Electrocardiology (ISHNE) standard format was established by Fabio Badilini in 1998. Repolaris provides a pure-Python parser and generator:
+### DICOM Waveform (`.dcm`, `.dicom`)
+Conforming to DICOM Part 3 Annex A.34 and C.10.9, `read_dicom_waveform()` supports **12-Lead ECG** (`1.2.840.10008.5.1.4.1.1.9.1.1`) and **General ECG** (`1.2.840.10008.5.1.4.1.1.9.1.2`), calibrating raw ADC integers from Tag `(5400, 1010)` to physical millivolts:
+$$\text{Signal (mV)} = (\text{ADC} - \text{Baseline}) \times \text{Sensitivity}$$
 
-* **Fixed Header (512 bytes):** Extracts patient ID, sex, date of birth, recording date, start time, lead specifications, and sampling frequency.
-* **Variable Block:** Decodes freeform physician clinical comments and diary markers.
-* **ADC Calibration:** Multiplexed 16-bit signed integers are scaled to physical millivolts (mV) using the exact nanovolt-per-bit resolution ($nV/	ext{LSB}$) recorded per channel.
+### HL7 Annotated ECG XML (`.xml`, `.aecg`)
+Conforming to the ANSI/HL7 aECG standard utilized in FDA ICH E14 Thorough QT clinical trials, `read_hl7_aecg()` maps IEEE 11073-10102 `MDC_ECG_LEAD_*` codes to standard clinical names and normalizes European comma decimals (`0,005 mV`) to IEEE floats.
 
-```python
-from repolaris.io.ishne_reader import read_ishne
+### SCP-ECG Standard (`.scp`)
+Conforming to CEN EN 1064:2005+A1:2007 and ISO 13713, `read_scp_ecg()` decodes Section 0 pointer tables, Section 3 lead configurations, and Section 6 difference-encoded rhythm waveforms, while guarding against unsupported Section 2 Huffman or Section 5 residual files with a clean `NotImplementedError`.
 
-record = read_ishne("holter_24h.ecg")
-print(f"Patient: {record.first_name} {record.last_name} ({record.sex})")
-print(f"Sampling Rate: {record.sampling_rate} Hz | Total Leads: {record.num_leads}")
-print(f"Duration: {record.duration_sec / 3600:.2f} hours")
-lead_1_mv = record.signals[0]
-```
-
----
-
-## 4. Excorde 3C (`.e3c`)
-
-Excorde 3C Holter devices (Fukuda Denshi) package digital Holter studies as proprietary archives containing separate raw waveform files and binary QRS detection headers. Repolaris reads `.e3c` archives directly in memory without creating temporary files on disk:
-* Automatically decompresses the internal ZIP structure in RAM.
-* Ingests 2-channel 16-bit binary streams.
-* Decodes 25-byte binary QRS event descriptors (`struct.unpack('<6IB', ...)`).
+### Portable Clinical ECG (`.pecg`)
+Designed for de-identified peer consultation (`save_pecg`, `load_pecg`), preserving Age, Sex, Race, Pacemaker Status, and Clinical Indication with Zstandard (`zstd`), Deflate, or raw zero-copy `np.memmap` storage.
